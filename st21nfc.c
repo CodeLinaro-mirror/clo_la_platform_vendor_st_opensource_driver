@@ -634,7 +634,7 @@ static long st21nfc_dev_ioctl(struct file *filp, unsigned int cmd,
 
 	int ret = 0;
 
-	u32 tmp;
+	u32 tmp = 0;
 
 	/* Check type and command number */
 	if (_IOC_TYPE(cmd) != ST21NFC_MAGIC)
