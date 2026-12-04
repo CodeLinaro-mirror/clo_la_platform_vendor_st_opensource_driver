@@ -14,6 +14,8 @@
 #include <linux/slab.h>
 #include <linux/init.h>
 #include <linux/list.h>
+#include <linux/i3c/device.h>
+#include <linux/i3c/master.h>
 #include <linux/irq.h>
 #include <linux/jiffies.h>
 #include <linux/uaccess.h>
@@ -36,40 +38,28 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #endif
+#include "st21nfc_i3c.h"
+#include <linux/version.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
-#include <linux/pinctrl/qcom-pinctrl.h>
-#include "st21nfc_i3c.h"
-#include "st_uapi.h"
-#include <linux/version.h>
-#include <linux/nvmem-consumer.h>
 
-#include <linux/i3c/device.h>
-#include <linux/i3c/master.h>
 
 #define MAX_BUFFER_SIZE 260
 #define ST21NFC_POWER_STATE_MAX 3
 // wake up for the duration of a typical transaction
 #define WAKEUP_SRC_TIMEOUT (500)
 
-#define DRIVER_VERSION "1.0_ST54M"
-// stay in IRQ_Out mode #define ST54M_IBI
+#define DRIVER_VERSION "1.1_ST54M"
+//#define ST54M_I3C_HOTJOIN_DISABLED
 
 #define PROP_PWR_MON_RW_ON_NTF nci_opcode_pack(NCI_GID_PROPRIETARY, 5)
 #define PROP_PWR_MON_RW_OFF_NTF nci_opcode_pack(NCI_GID_PROPRIETARY, 6)
 
-#define gpiod_set_value_t(x,y) if(!st21nfc_dev->secure_zone)\
-									gpiod_set_value(x,y)
+#define gpiod_set_value_t(x, y) gpiod_set_value(x, y)
 #define I3C_ID_NAME "st21nfc_i3c"
 
 
 static bool enable_debug_log = true;
-
-struct completion i3c_ibi_done;
-
-/* for i3c hack to reset NFCC before DAA */
-int saved_gpio_num = 0;
-int saved_irq_num = 0;
 
 /*The enum is used to index a pw_states array, the values matter here*/
 enum st21nfc_power_state {
@@ -82,8 +72,6 @@ static const char *const st21nfc_power_state_name[] = {
 
 	"IDLE", "ACTIVE", "ACTIVE_RW"
 };
-
-enum st21nfc_read_state { ST21NFC_HEADER, ST21NFC_PAYLOAD };
 
 struct nfc_sub_power_stats {
 	uint64_t count;
@@ -128,6 +116,11 @@ struct st21nfc_ctrl_dev {
 	struct gpio_desc *gpiod_irq;
 	struct gpio_desc *gpiod_pidle; // needed ?
 
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+	/* I3C bus (controller) node */
+	struct device_node *i3c_bus_np;
+	struct device *i3c_ctrl_dev;
+#endif // ST54M_I3C_HOTJOIN_DISABLED
 
 	struct miscdevice misc_gpio;
 	struct mutex lock;
@@ -139,18 +132,16 @@ struct st21nfc_device {
 	struct mutex pidle_mutex;
 	struct mutex irq_dir_mutex;
 
-    struct i3c_device *i3c_dev;
+	struct i3c_device *i3c_dev;
 
 	struct miscdevice st21nfc_device;
 	uint8_t buffer[MAX_BUFFER_SIZE];
 	bool irq_enabled;
-	bool irq_wake_up;
-	struct wakeup_source * irq_wakeup_source;
+	struct wakeup_source *irq_wakeup_source;
 	bool irq_is_attached;
 	bool device_open; /* Is device open? */
 	spinlock_t irq_enabled_lock;
 	enum st21nfc_power_state pw_current;
-	enum st21nfc_read_state r_state_current;
 	int irq_pw_stats_idle;
 	int p_idle_last;
 	struct nfc_sub_power_stats pw_states[ST21NFC_POWER_STATE_MAX];
@@ -162,8 +153,9 @@ struct st21nfc_device {
 	struct nfc_sub_power_stats c_pw_states[ST21NFC_POWER_STATE_MAX];
 	struct nfc_sub_power_stats_error c_pw_states_err;
 
-    /* Gpio Control platform driver */
-    struct st21nfc_ctrl_dev *ctrl;
+	/* Gpio Control platform driver */
+	struct st21nfc_ctrl_dev *ctrl;
+
 	/* CLK control */
 	bool clk_run;
 	struct clk *s_clk;
@@ -173,85 +165,90 @@ struct st21nfc_device {
 
 	/* irq_gpio polarity to be used */
 	unsigned int polarity_mode;
-    int    irq;
-	/*secure zone state*/
-	bool secure_zone;
+	int irq;
 
-	/* ibi I3C */
-	u8 *ibi_buf;
-    size_t ibi_len;
-    bool ibi_received;
 };
 
 // Definitions
-static int st21nfc_master_send(struct st21nfc_device *dev, const char *buf, int count);
-static int st21nfc_master_recv(struct st21nfc_device *dev, char *buf, int count);
+static int st21nfc_master_send(struct st21nfc_device *dev, const char *buf,
+			       int count);
+static int st21nfc_master_recv(struct st21nfc_device *dev, char *buf,
+			       int count);
 static void st21nfc_disable_irq(struct st21nfc_device *st21nfc_dev);
 static irqreturn_t st21nfc_dev_irq_handler(int irq, void *dev_id);
-
-
+static int st21nfc_ctrl_recovery(struct st21nfc_ctrl_dev *ctrl);
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+static int st21nfc_ctrl_daa_nfcc(struct st21nfc_device *dev);
+#endif // ST54M_I3C_HOTJOIN_DISABLED
 
 /*
  *  Routine for I3C master receive
 */
-static int st21nfc_master_recv (struct st21nfc_device *dev, char *buf, int count)
+static int st21nfc_master_recv(struct st21nfc_device *dev, char *buf, int count)
 {
-    struct i3c_priv_xfer xfer;
-    int ret = 0;
+	struct i3c_priv_xfer xfer;
+	int ret = 0;
 	if (enable_debug_log)
-        pr_info("%s: start: read data, count:%d\n", __func__, count);
-    // Set up the transfer structure for a read operation
-    xfer.data.in = buf;
-    xfer.len = count;
-    xfer.rnw = 1; // Set to 1 for read operation
+		pr_info("%s: start: read data, count:%d\n", __func__, count);
+	// Set up the transfer structure for a read operation
+	xfer.data.in = buf;
+	xfer.len = count;
+	xfer.rnw = 1; // Set to 1 for read operation
 
-    // Perform the private transfer
-    ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfer, 1);
-    if (ret != 0) {
-        pr_err("Failed to read data from I3C device: %d\n", ret);
-        return ret;
+	// Perform the private transfer
+	ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfer, 1);
+	if (ret != 0) {
+		pr_err("Failed to read data from I3C device: %d\n", ret);
+		return ret;
 	}
 	// read success return the number of bytes read
 	if (enable_debug_log)
-        pr_info("%s: end: read data, len:%d, ret:0x%x\n", __func__, xfer.len, ret);
+		pr_info("%s: end: read data, len:%d, ret:0x%x\n", __func__,
+			xfer.len, ret);
 	return xfer.len;
 }
 
 /*
  *  Routine for I3C master send
 */
-static int st21nfc_master_send(struct st21nfc_device *dev, const char *buf, int count)
+static int st21nfc_master_send(struct st21nfc_device *dev, const char *buf,
+			       int count)
 {
-    struct i3c_priv_xfer xfers;
-    u8 *scratchbuf;
-    int ret = 0;
+	struct i3c_priv_xfer xfers;
+	u8 *scratchbuf;
+	int ret = 0;
 	if (enable_debug_log)
-        pr_info("%s: start: write data, count:%d\n", __func__, count);
-    scratchbuf = kmalloc(sizeof(*scratchbuf) * count, GFP_KERNEL | GFP_DMA);
-    if (!scratchbuf)
-        return -ENOMEM;
-    // copy buffer to scratchbuf
-    memcpy(scratchbuf, buf, count);
+		pr_info("%s: start: write data, count:%d\n", __func__, count);
+	scratchbuf = kmalloc(sizeof(*scratchbuf) * count, GFP_KERNEL | GFP_DMA);
+	if (!scratchbuf)
+		return -ENOMEM;
+	// copy buffer to scratchbuf
+	memcpy(scratchbuf, buf, count);
 
-    xfers.data.out = scratchbuf;
-    xfers.len = count;
-    xfers.rnw = 0; // Write operation
+	xfers.data.out = scratchbuf;
+	xfers.len = count;
+	xfers.rnw = 0; // Write operation
 
-    ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfers, 1);
-    if (ret != 0) {
-	    pr_err("Failed to Write data to I3C device try again: %d\n", ret);
-        ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfers, 1);
-        if (ret != 0) {
-            pr_err("Failed to Write data to I3C device retry failure: %d\n", ret);
-            return ret;
+	ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfers, 1);
+	if (ret != 0) {
+		pr_err("Failed to Write data to I3C device try again: %d\n",
+		       ret);
+		ret = i3c_device_do_priv_xfers(dev->i3c_dev, &xfers, 1);
+		if (ret != 0) {
+			pr_err("Failed to Write data to I3C device retry failure: %d\n",
+			       ret);
+			goto out;
 		}
 	}
 	if (enable_debug_log)
-        pr_info("%s: end: wrote data, len:%d, ret:0x%x\n", __func__, count, ret);
+		pr_info("%s: end: wrote data, len:%d, ret:0x%x\n", __func__,
+			count, ret);
 
+	ret = xfers.len;
+out:
     kfree(scratchbuf);
 
-    return xfers.len;
+    return ret;
 }
 
 /*
@@ -299,7 +296,8 @@ static irqreturn_t st21nfc_dev_irq_handler(int irq, void *dev_id)
 	struct st21nfc_device *st21nfc_dev = dev_id;
 
 	if (st21nfc_dev->irq_wakeup_source != NULL)
-		__pm_wakeup_event(st21nfc_dev->irq_wakeup_source, WAKEUP_SRC_TIMEOUT);
+		__pm_wakeup_event(st21nfc_dev->irq_wakeup_source,
+				  WAKEUP_SRC_TIMEOUT);
 	st21nfc_disable_irq(st21nfc_dev);
 
 	/* Wake up waiting readers */
@@ -311,8 +309,7 @@ static irqreturn_t st21nfc_dev_irq_handler(int irq, void *dev_id)
 static int st21nfc_loc_set_polaritymode(struct st21nfc_device *st21nfc_dev,
 					int mode)
 {
-
-    struct device *dev = &st21nfc_dev->i3c_dev->dev;
+	struct device *dev = &st21nfc_dev->i3c_dev->dev;
 
 	unsigned int irq_type;
 	int ret;
@@ -346,7 +343,8 @@ static int st21nfc_loc_set_polaritymode(struct st21nfc_device *st21nfc_dev,
 	 * for reading.  it is cleared when all data has been read.
 	 */
 	if (enable_debug_log)
-		pr_debug("%s : requesting IRQ %d\n", __func__, st21nfc_dev->irq);
+		pr_debug("%s : requesting IRQ %d\n", __func__,
+			 st21nfc_dev->irq);
 	st21nfc_dev->irq_enabled = true;
 
 	ret = devm_request_irq(dev, st21nfc_dev->irq, st21nfc_dev_irq_handler,
@@ -565,13 +563,11 @@ static int st21nfc_release(struct inode *inode, struct file *file)
 	struct st21nfc_device *st21nfc_dev = container_of(
 		file->private_data, struct st21nfc_device, st21nfc_device);
 
-    struct device *dev = &st21nfc_dev->i3c_dev->dev;
+	struct device *dev = &st21nfc_dev->i3c_dev->dev;
 
 	if (st21nfc_dev->irq_is_attached) {
 		st21nfc_disable_irq(st21nfc_dev);
-		devm_free_irq(dev,
-					st21nfc_dev->irq,
-					st21nfc_dev);
+		devm_free_irq(dev, st21nfc_dev->irq, st21nfc_dev);
 		st21nfc_dev->irq_is_attached = false;
 	}
 
@@ -588,14 +584,15 @@ static long st21nfc_dev_ioctl(struct file *filp, unsigned int cmd,
 
 	struct st21nfc_device *st21nfc_dev = container_of(
 		filp->private_data, struct st21nfc_device, st21nfc_device);
-    struct device *dev = &st21nfc_dev->i3c_dev->dev;
+	struct device *dev = &st21nfc_dev->i3c_dev->dev;
 
 	int ret = 0;
-    u32 tmp = 0;
+	int recovery_ret;
 
 	// Debug trace
-    if (enable_debug_log)
-	   pr_debug("%s : cmd:%d  arg:%ld \n", __func__, cmd, arg);
+	if (enable_debug_log)
+		pr_debug("%s : cmd:%d  arg:%ld \n", __func__, cmd, arg);
+
 	/* Check type and command number */
 	if (_IOC_TYPE(cmd) != ST21NFC_MAGIC)
 		return -ENOTTY;
@@ -634,18 +631,25 @@ static long st21nfc_dev_ioctl(struct file *filp, unsigned int cmd,
 			gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 0);
 			msleep(20);
 			gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 1);
-			usleep_range(20000, 21000);
+			usleep_range(10000, 11000);
 			if (gpiod_get_value(st21nfc_dev->ctrl->gpiod_irq) == 0) {
 				/* another pulse low for 20 millisecs */
-				gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 0);
+				gpiod_set_value_t(
+					st21nfc_dev->ctrl->gpiod_reset, 0);
 				msleep(20);
-				gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 1);
-				pr_info("%s done Double Pulse Request\n", __func__);
+				gpiod_set_value_t(
+					st21nfc_dev->ctrl->gpiod_reset, 1);
+				pr_info("%s done Double Pulse Request\n",
+					__func__);
 			} else {
-				pr_info("%s done Double Pulse Request (simple ok)\n", __func__);
+				pr_info("%s done Double Pulse Request (simple ok)\n",
+					__func__);
 			}
 		}
-		st21nfc_dev->r_state_current = ST21NFC_HEADER;
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+		/* Perform address assignment after NFCC reset */
+		st21nfc_ctrl_daa_nfcc(st21nfc_dev);
+#endif
 		break;
 
 	case ST21NFC_GET_WAKEUP:
@@ -668,62 +672,23 @@ static long st21nfc_dev_ioctl(struct file *filp, unsigned int cmd,
 		/* For ST21NFCD usage only */
 		pr_info("%s Recovery Request\n", __func__);
 		mutex_lock(&st21nfc_dev->irq_dir_mutex);
-		if (!IS_ERR_OR_NULL(st21nfc_dev->ctrl->gpiod_reset)) {
-			if (st21nfc_dev->irq_is_attached) {
-				devm_free_irq(dev,
-					      st21nfc_dev->irq,
-					      st21nfc_dev);
-				st21nfc_dev->irq_is_attached = false;
-			}
-			/* pulse low for 20 millisecs */
-			gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 0);
-			usleep_range(10000, 11000);
-			/* During the reset, force IRQ OUT as */
-			/* DH output instead of input in normal usage */
-			ret = gpiod_direction_output(st21nfc_dev->ctrl->gpiod_irq, 1);
-			if (ret) {
-				pr_err("%s : gpiod_direction_output failed\n",
-				       __func__);
-				ret = -ENODEV;
-				mutex_unlock(&st21nfc_dev->irq_dir_mutex);
-				break;
-			}
-
-			gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 1);
-			usleep_range(10000, 11000);
-			gpiod_set_value_t(st21nfc_dev->ctrl->gpiod_reset, 1);
-
-			pr_info("%s done Pulse Request\n", __func__);
+		if (st21nfc_dev->irq_is_attached) {
+			devm_free_irq(dev, st21nfc_dev->irq, st21nfc_dev);
+			st21nfc_dev->irq_is_attached = false;
 		}
 
-		msleep(25);
-		gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 0);
-		msleep(25);
-		gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 1);
-		msleep(25);
-		gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 0);
-		msleep(25);
-		// Add one more sequence for ST54M I3C Revovery
-		gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 1);
-		msleep(25);
-		gpiod_set_value(st21nfc_dev->ctrl->gpiod_irq, 0);
-		msleep(25);
-		// ensure to wait 200ms before reset
-		msleep(100);
-		pr_info("%s Recovery procedure finished\n", __func__);
-		ret = gpiod_direction_input(st21nfc_dev->ctrl->gpiod_irq);
-		if (ret) {
-			pr_err("%s : gpiod_direction_input failed\n", __func__);
-			ret = -ENODEV;
-		}
+		recovery_ret = st21nfc_ctrl_recovery(st21nfc_dev->ctrl);
+		if (recovery_ret)
+			pr_err("%s: GPIO recovery failed: %d\n", __func__,
+			       recovery_ret);
 
 		st21nfc_dev->irq_enabled = true;
 
-		ret = devm_request_irq(dev,
-				       st21nfc_dev->irq,
+		ret = devm_request_irq(dev, st21nfc_dev->irq,
 				       st21nfc_dev_irq_handler,
 				       st21nfc_dev->polarity_mode,
-				       st21nfc_dev->st21nfc_device.name, st21nfc_dev);
+				       st21nfc_dev->st21nfc_device.name,
+				       st21nfc_dev);
 		if (ret) {
 			pr_err("%s : devm_request_irq failed\n", __func__);
 			mutex_unlock(&st21nfc_dev->irq_dir_mutex);
@@ -733,13 +698,12 @@ static long st21nfc_dev_ioctl(struct file *filp, unsigned int cmd,
 		st21nfc_disable_irq(st21nfc_dev);
 
 		mutex_unlock(&st21nfc_dev->irq_dir_mutex);
-
+		ret = recovery_ret;
 		break;
 	case ST21NFC_ON_OFF:
-	        ret = __get_user(tmp, (u32 __user *)arg);
-		if (ret == 0) {
-		}
-        break;
+		// BOB is not supported in this kernel driver, contact ST for support.
+		pr_debug("%s BoB control not supported, ignored\n", __func__);
+		break;
 	default:
 		pr_err("%s bad ioctl %u\n", __func__, cmd);
 		ret = -EINVAL;
@@ -756,14 +720,14 @@ static unsigned int st21nfc_poll(struct file *file, poll_table *wait)
 	unsigned int mask = 0;
 	int pinlev = 0;
 
-    if (enable_debug_log)
-        pr_debug("%s : before poll_wait \n", __func__);
+	if (enable_debug_log)
+		pr_debug("%s : before poll_wait \n", __func__);
 
 	/* wait for Wake_up_pin == high  */
 	poll_wait(file, &st21nfc_dev->read_wq, wait);
 
-    if (enable_debug_log)
-        pr_debug("%s : after poll_wait \n", __func__);
+	if (enable_debug_log)
+		pr_debug("%s : after poll_wait \n", __func__);
 
 	pinlev = gpiod_get_value(st21nfc_dev->ctrl->gpiod_irq);
 	mutex_lock(&st21nfc_dev->irq_dir_mutex);
@@ -785,9 +749,14 @@ static unsigned int st21nfc_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
-
+#ifdef WITH_PING_DURING_PROBE
+#error "WITH_PING_DURING_PROBE is not supported yet"
+#endif // WITH_PING_DURING_PROBE
 static const struct file_operations st21nfc_dev_fops = {
 	.owner = THIS_MODULE,
+#if (KERNEL_VERSION(6, 12, 0) > LINUX_VERSION_CODE)
+	.llseek = no_llseek,
+#endif
 	.read = st21nfc_dev_read,
 	.write = st21nfc_dev_write,
 	.open = st21nfc_dev_open,
@@ -798,23 +767,6 @@ static const struct file_operations st21nfc_dev_fops = {
 	.compat_ioctl = st21nfc_dev_ioctl
 #endif
 };
-
-
-static ssize_t st21nfc_addr_show(struct device *dev, struct device_attribute *attr,
-			     char *buf)
-{
-    // Do Nothing
-    return 0;
-
-} /* st21nfc_addr_show() */
-
-static ssize_t st21nfc_addr_store(struct device *dev, struct device_attribute *attr,
-			      const char *buf, size_t count)
-{
-    // Do Nothing
-    return 0;
-
-} /* st21nfc_addr_store() */
 
 static ssize_t version_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
@@ -906,14 +858,11 @@ static ssize_t power_stats_show(struct device *dev,
 		idle_duration + active_ce_duration + active_rw_duration);
 }
 
-static DEVICE_ATTR_RW(st21nfc_addr);
-
 static DEVICE_ATTR_RO(version);
 
 static DEVICE_ATTR_RO(power_stats);
 
 static struct attribute *st21nfc_attrs[] = {
-	&dev_attr_st21nfc_addr.attr,
 	&dev_attr_version.attr,
 	&dev_attr_power_stats.attr,
 	NULL,
@@ -969,7 +918,7 @@ static int st21nfc_probe(struct i3c_device *client)
 	struct device *dev = &client->dev;
 	struct st21nfc_ctrl_dev *ctrl;
 	unsigned int clkreq_gpio = 0;
-	pr_info("%s: enter\n",__func__);
+	pr_info("%s: enter\n", __func__);
 
 	st21nfc_dev = devm_kzalloc(dev, sizeof(*st21nfc_dev), GFP_KERNEL);
 	if (st21nfc_dev == NULL)
@@ -977,10 +926,8 @@ static int st21nfc_probe(struct i3c_device *client)
 
 	/* store for later use */
 	st21nfc_dev->i3c_dev = client;
-	st21nfc_dev->r_state_current = ST21NFC_HEADER;
 
-
-    /* Get GPIOs from st21nfc_gpio */
+	/* Get GPIOs from st21nfc_gpio */
 	ctrl = st21nfc_ctrl_from_phandle(dev);
 	if (IS_ERR(ctrl)) {
 		pr_err("%s : st21nfc_ctrl_from_phandle failed\n", __func__);
@@ -988,27 +935,26 @@ static int st21nfc_probe(struct i3c_device *client)
 	}
 	st21nfc_dev->ctrl = ctrl;
 
-    st21nfc_dev->secure_zone = false;
-    pr_info("%s:st21nfc_dev->secure_zone = %s", __func__, st21nfc_dev->secure_zone ? "true" : "false");
-
-    // GPIOs management
-	// gpiod_pidle management
+	// GPIOs are probed from ctrl device
+	// gpiod_pidle logic if found
 	if (IS_ERR_OR_NULL(st21nfc_dev->ctrl->gpiod_pidle)) {
 		pr_warn("[OPTIONAL] %s: Unable to request pidle-gpio\n",
 			__func__);
 		ret = 0;
 	} else {
 		if (!device_property_read_bool(dev, "st,pidle_active_low")) {
-			pr_info("%s:[OPTIONAL] pidle_active_low not set\n", __func__);
+			pr_info("%s:[OPTIONAL] pidle_active_low not set\n",
+				__func__);
 			st21nfc_dev->pidle_active_low = false;
 		} else {
-			pr_info("%s:[OPTIONAL] pidle_active_low set\n", __func__);
+			pr_info("%s:[OPTIONAL] pidle_active_low set\n",
+				__func__);
 			st21nfc_dev->pidle_active_low = true;
 		}
 		/* Prepare a workqueue for st21nfc_dev_power_stats_handler */
 		st21nfc_dev->st_p_wq = create_workqueue("st_pstate_work");
-		if(!st21nfc_dev->st_p_wq) {
-            /* gpio to be released by platform driver */
+		if (!st21nfc_dev->st_p_wq) {
+			/* gpio to be released by platform driver */
 			return -ENODEV;
 		}
 		mutex_init(&st21nfc_dev->pidle_mutex);
@@ -1043,31 +989,22 @@ static int st21nfc_probe(struct i3c_device *client)
 		pr_warn("[OPTIONAL] %s : Unable to request clkreq-gpios\n",
 			__func__);
 		ret = 0;
-		st21nfc_dev->clk_run = false;
 	} else {
 		/* clkreq GPIO number from device tree*/
-		ret = of_property_read_u32_index(st21nfc_dev->ctrl->dev->of_node,
-				 "clkreq-gpios", 1, &clkreq_gpio);
+		ret = of_property_read_u32_index(
+			st21nfc_dev->ctrl->dev->of_node, "clkreq-gpios", 1,
+			&clkreq_gpio);
 		if (ret < 0) {
 			pr_err("%s Failed to read clkreq gpio number (clkreq-gpios), ret: %d\n",
-				__func__, ret);
+			       __func__, ret);
 			goto err_pidle_workqueue;
 		}
-		/* configure clkreq GPIO as wakeup capable */
-		ret = msm_gpio_mpm_wake_set(clkreq_gpio, true);
-		if (ret < 0) {
-			pr_err("%s Failed to setup clkreq gpio %d as wakeup capable, ret: %d\n", __func__, clkreq_gpio , ret);
-			goto err_pidle_workqueue;
-		} else
-			pr_info("%s clkreq gpio %d successfully setup for wakeup capable\n", __func__, clkreq_gpio);
-        // configure clkreq gpio if needed
 		if (!device_property_read_bool(dev, "st,clk_pinctrl")) {
 			pr_debug("%s:[OPTIONAL] clk_pinctrl not set\n",
 				 __func__);
 			st21nfc_dev->pinctrl_en = 0;
 		} else {
-			pr_debug("%s:[OPTIONAL] clk_pinctrl set\n",
-				 __func__);
+			pr_debug("%s:[OPTIONAL] clk_pinctrl set\n", __func__);
 			st21nfc_dev->pinctrl_en = 1;
 		}
 
@@ -1077,7 +1014,7 @@ static int st21nfc_probe(struct i3c_device *client)
 
 	}
 
-    st21nfc_dev->irq = gpiod_to_irq(st21nfc_dev->ctrl->gpiod_irq);
+	st21nfc_dev->irq = gpiod_to_irq(st21nfc_dev->ctrl->gpiod_irq);
 
 	/* init mutex and queues */
 	init_waitqueue_head(&st21nfc_dev->read_wq);
@@ -1100,7 +1037,7 @@ static int st21nfc_probe(struct i3c_device *client)
 	st21nfc_dev->st21nfc_device.fops = &st21nfc_dev_fops;
 	st21nfc_dev->st21nfc_device.parent = dev;
 
-    i3cdev_set_drvdata(client, st21nfc_dev);
+	i3cdev_set_drvdata(client, st21nfc_dev);
 
 	ret = misc_register(&st21nfc_dev->st21nfc_device);
 	if (ret) {
@@ -1113,14 +1050,10 @@ static int st21nfc_probe(struct i3c_device *client)
 		pr_err("%s : sysfs_create_group failed\n", __func__);
 		goto err_sysfs_create_group_failed;
 	}
-	st21nfc_dev->irq_wakeup_source = wakeup_source_register(NULL, "st21nfc");
-	st21nfc_dev->irq_wake_up = false;
+	st21nfc_dev->irq_wakeup_source =
+		wakeup_source_register(NULL, "st21nfc");
 
-#ifdef ST54M_IBI
-    st21_enable_ibi(st21nfc_dev->i3c_dev);
-#endif
-
-	pr_info("%s: probing nfc i3c success\n",__func__);
+	pr_info("%s: probing nfc i3c success\n", __func__);
 
 	return 0;
 
@@ -1154,8 +1087,7 @@ err_pidle_workqueue:
 
 static void st21nfc_remove(struct i3c_device *client)
 {
-
-    struct st21nfc_device *st21nfc_dev = i3cdev_get_drvdata(client);
+	struct st21nfc_device *st21nfc_dev = i3cdev_get_drvdata(client);
 
 	st21nfc_clock_deselect(st21nfc_dev);
 	misc_deregister(&st21nfc_dev->st21nfc_device);
@@ -1163,7 +1095,7 @@ static void st21nfc_remove(struct i3c_device *client)
 		sysfs_remove_file(&client->dev.kobj,
 				  &dev_attr_power_stats.attr);
 		mutex_destroy(&st21nfc_dev->pidle_mutex);
-		devm_gpiod_put(&client->dev,st21nfc_dev->ctrl->gpiod_pidle);
+		devm_gpiod_put(&client->dev, st21nfc_dev->ctrl->gpiod_pidle);
 	}
 	sysfs_remove_group(&client->dev.kobj, &st21nfc_attr_grp);
 	if (st21nfc_dev->irq_wakeup_source) {
@@ -1174,13 +1106,13 @@ static void st21nfc_remove(struct i3c_device *client)
 	mutex_destroy(&st21nfc_dev->irq_dir_mutex);
 	acpi_dev_remove_driver_gpios(ACPI_COMPANION(&client->dev));
 	if (!IS_ERR_OR_NULL(st21nfc_dev->ctrl->gpiod_reset)) {
-		devm_gpiod_put(&client->dev,st21nfc_dev->ctrl->gpiod_reset);
+		devm_gpiod_put(&client->dev, st21nfc_dev->ctrl->gpiod_reset);
 	}
 	if (!IS_ERR_OR_NULL(st21nfc_dev->ctrl->gpiod_irq)) {
-		devm_gpiod_put(&client->dev,st21nfc_dev->ctrl->gpiod_irq);
+		devm_gpiod_put(&client->dev, st21nfc_dev->ctrl->gpiod_irq);
 	}
 	if (!IS_ERR_OR_NULL(st21nfc_dev->ctrl->gpiod_clkreq)) {
-		devm_gpiod_put(&client->dev,st21nfc_dev->ctrl->gpiod_clkreq);
+		devm_gpiod_put(&client->dev, st21nfc_dev->ctrl->gpiod_clkreq);
 	}
 
 }
@@ -1201,7 +1133,7 @@ static const struct i3c_device_id st21nfc_id[] = {
 	/* ST54L NFC i3c slave: MID:0x208 >> 1 = 0x104 - ST54 PID must be 0x0208 11005000 */
 	//I3C_DEVICE(0x104, 0x1100, (void *)5000 ),
 	/* ST54M NFC i3c slave: MID:0x208 >> 1 = 0x104 - ST54 PID must be 0x0208 11008000 */
-	I3C_DEVICE(0x104, 0x1100, (void *)8000 ),
+	I3C_DEVICE(0x104, 0x1100, (void *)8000),
 	{ /* sentinel */ },
 };
 
@@ -1238,15 +1170,73 @@ static struct i3c_driver st21nfc_i3c_driver = {
 static int st21nfc_gpio_open(struct inode *inode, struct file *file)
 {
 	struct miscdevice *mdev = file->private_data;
-	struct st21nfc_ctrl_dev *ctrl = container_of(mdev, struct st21nfc_ctrl_dev, misc_gpio);
+	struct st21nfc_ctrl_dev *ctrl =
+		container_of(mdev, struct st21nfc_ctrl_dev, misc_gpio);
 
 	file->private_data = ctrl;
 	return 0;
 }
 
-static long st21nfc_gpio_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static int st21nfc_ctrl_recovery(struct st21nfc_ctrl_dev *ctrl)
 {
+	int ret;
 
+	if (IS_ERR_OR_NULL(ctrl->gpiod_reset) ||
+	    IS_ERR_OR_NULL(ctrl->gpiod_irq))
+		return -ENODEV;
+
+	mutex_lock(&ctrl->lock);
+
+	/* Pulse reset low before driving the IRQ line for recovery. */
+	gpiod_set_value(ctrl->gpiod_reset, 0);
+	usleep_range(10000, 11000);
+	ret = gpiod_direction_output(ctrl->gpiod_irq, 1);
+	if (ret) {
+		pr_err("%s: gpiod_direction_output failed: %d\n", __func__,
+		       ret);
+		gpiod_set_value(ctrl->gpiod_reset, 1);
+		goto out;
+	}
+
+	gpiod_set_value(ctrl->gpiod_irq, 1);
+	usleep_range(10000, 11000);
+	gpiod_set_value(ctrl->gpiod_reset, 1);
+	pr_info("%s: done Pulse Request\n", __func__);
+
+	msleep(25);
+	gpiod_set_value(ctrl->gpiod_irq, 0);
+	msleep(25);
+	gpiod_set_value(ctrl->gpiod_irq, 1);
+	msleep(25);
+	gpiod_set_value(ctrl->gpiod_irq, 0);
+#ifndef ST54M_I3C_HOTJOIN_DISABLED
+	msleep(25);
+	gpiod_set_value(ctrl->gpiod_irq, 1);
+	msleep(25);
+	gpiod_set_value(ctrl->gpiod_irq, 0);
+	msleep(100);
+#else
+	msleep(150);
+#endif
+
+	ret = gpiod_direction_input(ctrl->gpiod_irq);
+	if (ret)
+		pr_err("%s: gpiod_direction_input failed: %d\n", __func__,
+		       ret);
+	pr_info("%s: Recovery procedure finished\n", __func__);
+
+	/* Reset NFCC after the recovery waveform. */
+	gpiod_set_value(ctrl->gpiod_reset, 0);
+	usleep_range(20000, 21000);
+	gpiod_set_value(ctrl->gpiod_reset, 1);
+out:
+	mutex_unlock(&ctrl->lock);
+	return ret;
+}
+
+static long st21nfc_gpio_ioctl(struct file *file, unsigned int cmd,
+			       unsigned long arg)
+{
 	struct st21nfc_ctrl_dev *ctrl = file->private_data;
 	int ret;
 
@@ -1254,71 +1244,119 @@ static long st21nfc_gpio_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	case ST21NFC_RECOVERY:
 	case ST21NFC_LEGACY_RECOVERY:
 		pr_info("%s Recovery Request from platform driver\n", __func__);
-		/* pulse low for 20 millisecs */
-		gpiod_set_value(ctrl->gpiod_reset, 0);
-		usleep_range(10000, 11000);
-		/* During the reset, force IRQ OUT as DH output instead of input in normal usage */
-		ret = gpiod_direction_output(ctrl->gpiod_irq, 1);
-		if (ret) {
-			pr_err("%s : gpiod_direction_output failed\n",
-					__func__);
-			ret = -ENODEV;
-			break;
-		}
-		gpiod_set_value(ctrl->gpiod_irq, 1);
-		usleep_range(10000, 11000);
-		gpiod_set_value(ctrl->gpiod_reset, 1);
-        pr_info("%s done Pulse Request\n", __func__);
-		msleep(25);
-		gpiod_set_value(ctrl->gpiod_irq, 0);
-		msleep(25);
-		gpiod_set_value(ctrl->gpiod_irq, 1);
-		msleep(25);
-		gpiod_set_value(ctrl->gpiod_irq, 0);
-		msleep(25);
-		// Add one more sequence for ST54M I3C Revovery
-		gpiod_set_value(ctrl->gpiod_irq, 1);
-		msleep(25);
-		gpiod_set_value(ctrl->gpiod_irq, 0);
-		msleep(25);
-		// ensure to wait 200ms before reset
-		msleep(100);
-		pr_info("%s Recovery procedure finished\n", __func__);
-		ret = gpiod_direction_input(ctrl->gpiod_irq);
-		if (ret) {
-			pr_err("%s : gpiod_direction_input failed\n", __func__);
-			ret = -ENODEV;
-		}
-        // Reset NFCC
-		gpiod_set_value(ctrl->gpiod_reset, 0);
-		usleep_range(20000, 21000);
-		gpiod_set_value(ctrl->gpiod_reset, 1);
-		return 0;
-    break;
+		ret = st21nfc_ctrl_recovery(ctrl);
+		break;
 	default:
-	    pr_err("%s bad ioctl %u\n", __func__, cmd);
+		pr_err("%s bad ioctl %u\n", __func__, cmd);
 		return -ENOTTY;
 	}
-	return 0;
+	return ret;
 }
 
 static const struct file_operations st21nfc_gpio_fops = {
-	.owner          = THIS_MODULE,
-	.open           = st21nfc_gpio_open,
+	.owner = THIS_MODULE,
+	.open = st21nfc_gpio_open,
 	.unlocked_ioctl = st21nfc_gpio_ioctl,
-	.llseek         = noop_llseek,
+	.llseek = noop_llseek,
 };
 
 /* -------------------------------------------------------------------------- */
 /* Platform driver                                                             */
 /* -------------------------------------------------------------------------- */
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+static struct device_node *
+st21nfc_ctrl_find_i3c_bus_node(struct device_node *gpio_np)
+{
+	struct device_node *target_np;
+
+	for_each_compatible_node(target_np, NULL, "st,st21nfc_i3c") {
+		struct device_node *gpio_ref;
+		struct device_node *bus_np;
+
+		gpio_ref = of_parse_phandle(target_np, "st,nfc-gpio", 0);
+		if (!gpio_ref)
+			continue;
+
+		if (gpio_ref != gpio_np) {
+			of_node_put(gpio_ref);
+			continue;
+		}
+
+		bus_np = of_get_parent(target_np);
+		of_node_put(gpio_ref);
+		of_node_put(target_np);
+		return bus_np;
+	}
+
+	return NULL;
+}
+
+/*
+ * Returns the I3C controller device of the bus the NFCC is connected to, with a
+ * reference held, or NULL if it is not registered (yet).
+ */
+static struct device *st21nfc_ctrl_find_i3c_controller(struct st21nfc_ctrl_dev *ctrl)
+{
+	struct platform_device *pdev;
+	struct device *controller_dev;
+
+	pdev = of_find_device_by_node(ctrl->i3c_bus_np);
+	if (!pdev)
+		return NULL;
+
+	controller_dev = device_find_child(&pdev->dev, ctrl->i3c_bus_np,
+				       device_match_of_node);
+	put_device(&pdev->dev);
+
+	return controller_dev;
+}
+
+static void st21nfc_ctrl_put_i3c_bus_np(void *np)
+{
+	of_node_put(np);
+}
+
+static void st21nfc_ctrl_put_i3c_ctrl_dev(void *dev)
+{
+	put_device(dev);
+}
+
+/* Redo the I3C dynamic address assignment after the NFCC has been reset */
+static int st21nfc_ctrl_daa_nfcc(struct st21nfc_device *dev)
+{
+	int ret; 
+
+// #define ST21NFC_I3C_SETDASA
+#ifdef ST21NFC_I3C_SETDASA
+	struct i3c_device *i3cdev = dev->i3c_dev;
+
+	// Set the Dynamic Address Assignment (DAA)
+	ret = i3c_device_do_setdasa(i3cdev);
+	if (ret) {
+		pr_err("%s, Failed to set DASA for I3C device: %d - try again\n", __func__, ret);
+		ret = i3c_device_do_setdasa(i3cdev);
+		if (ret)
+			pr_err("%s, Failed to set DASA 2nd try for I3C device: %d\n", __func__,
+			       ret);
+	}
+	pr_info("%s, return %d", __func__, ret);
+#else // use controller to trigger DAA (can be SETDASA or ENTDAA)
+    ret = i3c_master_do_daa(container_of(dev->ctrl->i3c_ctrl_dev, struct i3c_master_controller, dev));
+#endif
+	return ret;
+}
+#endif // ST54M_I3C_HOTJOIN_DISABLED
 
 static int st21nfc_ctrl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct st21nfc_ctrl_dev *ctrl;
 	int ret;
-	pr_info("%s: enter\n",__func__);
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+	struct device *i3c_ctrl_dev;
+	struct i3c_master_controller *i3c_master;
+#endif
+	pr_info("%s: enter\n", __func__);
 
 	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
 	if (!ctrl)
@@ -1327,70 +1365,106 @@ static int st21nfc_ctrl_probe(struct platform_device *pdev)
 	ctrl->dev = dev;
 	mutex_init(&ctrl->lock);
 
-    // Reset GPIO - NFC_CHIP_EN
-	ctrl->gpiod_reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-	if (IS_ERR(ctrl->gpiod_reset))
-	{
-	    pr_err("st21nfc_ctrl_probe error for gpiod_reset \n");
-		return dev_err_probe(dev, PTR_ERR(ctrl->gpiod_reset),
-				     "failed to get reset gpio\n");
-	}
+		// Reset GPIO - NFC_CHIP_EN
+		ctrl->gpiod_reset =
+			devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+		if (IS_ERR(ctrl->gpiod_reset)) {
+			pr_err("st21nfc_ctrl_probe error for gpiod_reset \n");
+			return dev_err_probe(dev, PTR_ERR(ctrl->gpiod_reset),
+					     "failed to get reset gpio\n");
+		}
 	/*
 	 * IRQ line is owned by control driver as an input GPIO descriptor.
 	 * The I3C driver will later map it to an IRQ number via gpiod_to_irq().
 	 */
 	// Irq GPIO - NFC_IRQ_OUT
 	ctrl->gpiod_irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
-	if (IS_ERR(ctrl->gpiod_irq))
-	{
-	    pr_err("st21nfc_ctrl_probe error for gpiod_irq \n");
+	if (IS_ERR(ctrl->gpiod_irq)) {
+		pr_err("st21nfc_ctrl_probe error for gpiod_irq \n");
 		return dev_err_probe(dev, PTR_ERR(ctrl->gpiod_irq),
 				     "failed to get irq gpio\n");
 	}
 
-    // Pidle GPIO - PWR state ?
-    ctrl->gpiod_pidle = devm_gpiod_get_optional(dev, "pidle", GPIOD_IN);
+	// Pidle GPIO - PWR state ?
+	ctrl->gpiod_pidle = devm_gpiod_get_optional(dev, "pidle", GPIOD_IN);
 	if (IS_ERR(ctrl->gpiod_pidle)) {
-		dev_warn(dev, "failed to get pidle gpio: %ld, continuing without it\n",
+		dev_warn(
+			dev,
+			"failed to get pidle gpio: %ld, continuing without it\n",
 			PTR_ERR(ctrl->gpiod_pidle));
 		ctrl->gpiod_pidle = NULL;
 	}
-    // ClkReq GPIO - NFC_CLK_REQ
-    ctrl->gpiod_clkreq = devm_gpiod_get_optional(dev, "clkreq", GPIOD_IN);
+	// ClkReq GPIO - NFC_CLK_REQ
+	ctrl->gpiod_clkreq = devm_gpiod_get_optional(dev, "clkreq", GPIOD_IN);
 	if (IS_ERR(ctrl->gpiod_clkreq)) {
-		dev_warn(dev, "failed to get clkreq gpio: %ld, continuing without it\n",
+		dev_warn(
+			dev,
+			"failed to get clkreq gpio: %ld, continuing without it\n",
 			PTR_ERR(ctrl->gpiod_clkreq));
 		ctrl->gpiod_clkreq = NULL;
 	}
 
 	platform_set_drvdata(pdev, ctrl);
 
-	ctrl->misc_gpio.minor  = MISC_DYNAMIC_MINOR;
-	ctrl->misc_gpio.name   = "st21nfc_gpio";
-	ctrl->misc_gpio.fops   = &st21nfc_gpio_fops;
+	ctrl->misc_gpio.minor = MISC_DYNAMIC_MINOR;
+	ctrl->misc_gpio.name = "st21nfc_gpio";
+	ctrl->misc_gpio.fops = &st21nfc_gpio_fops;
 	ctrl->misc_gpio.parent = dev;
 
 	ret = misc_register(&ctrl->misc_gpio);
 	if (ret)
-		return dev_err_probe(dev, ret, "failed to register /dev/nfc_gpio\n");
+		return dev_err_probe(dev, ret,
+				     "failed to register /dev/nfc_gpio\n");
 
-	pr_info("%s: NFCC Done - /dev/st21nfc_gpio ready\n",__func__);
+	pr_info("%s: NFCC Done - /dev/st21nfc_gpio ready\n", __func__);
 
-    /* Reset ST54M during GPIO probe to trig I3C Hot Join*/
-    // Drive the GPIO (set it high low high)
-    gpiod_set_value(ctrl->gpiod_reset, 1);
-    usleep_range(10000, 11000);
-    gpiod_set_value(ctrl->gpiod_reset, 0);
-    usleep_range(10000, 11000);
-    gpiod_set_value(ctrl->gpiod_reset, 1);
-	/*
-    usleep_range(10000, 11000);
-	gpiod_set_value(ctrl->gpiod_reset, 0);
-    usleep_range(10000, 11000);
-    gpiod_set_value(ctrl->gpiod_reset, 1);
-    usleep_range(10000, 11000); */
-	pr_info("%s: NFCC reset Done\n",__func__);
-    usleep_range(10000, 11000);
+		/* Reset ST54M during GPIO probe to trig I3C Hot Join*/
+		// Drive the GPIO (set it high low high)
+		gpiod_set_value(ctrl->gpiod_reset, 1);
+		usleep_range(10000, 11000);
+		gpiod_set_value(ctrl->gpiod_reset, 0);
+		usleep_range(10000, 11000);
+		gpiod_set_value(ctrl->gpiod_reset, 1);
+		pr_info("%s: NFCC reset Done\n", __func__);
+		usleep_range(10000, 11000);
+#ifdef ST54M_I3C_HOTJOIN_DISABLED
+		/* Trigger I3C DAA from controller */ 
+		/* Get I3C bus device node */
+		ctrl->i3c_bus_np = of_parse_phandle(dev->of_node, "i3c-bus", 0);
+		if (!ctrl->i3c_bus_np)
+			ctrl->i3c_bus_np =
+				st21nfc_ctrl_find_i3c_bus_node(dev->of_node);
+		if (ctrl->i3c_bus_np) {
+			ret = devm_add_action_or_reset(dev, st21nfc_ctrl_put_i3c_bus_np, ctrl->i3c_bus_np);
+			if (ret)
+				return ret;
+			/* The DAA needs the I3C controller, wait for it to be registered */
+			i3c_ctrl_dev = st21nfc_ctrl_find_i3c_controller(ctrl);
+			if (!i3c_ctrl_dev)
+				return dev_err_probe(dev, -EPROBE_DEFER, "waiting for I3C controller %pOF\n",
+							ctrl->i3c_bus_np);
+			i3c_master = container_of(i3c_ctrl_dev,
+						  struct i3c_master_controller,
+						  dev);
+			if (!i3c_master->init_done) {
+				put_device(i3c_ctrl_dev);
+				return dev_err_probe(dev, -EPROBE_DEFER,
+						     "I3C controller %pOF is still initializing\n",
+						     ctrl->i3c_bus_np);
+			}
+			ret = devm_add_action_or_reset(dev,
+						       st21nfc_ctrl_put_i3c_ctrl_dev,
+						       i3c_ctrl_dev);
+			if (ret)
+				return ret;
+			ret = i3c_master_do_daa(i3c_master);
+			/* Save the I3C controller device in the context */
+			ctrl->i3c_ctrl_dev = i3c_ctrl_dev;
+			dev_info(dev, "I3C DAA on %pOF, ret %d\n", ctrl->i3c_bus_np, ret);
+		} else {
+			dev_warn(dev, "no I3C bus reference found, I3C DAA disabled\n");
+		}		
+#endif // ST54M_I3C_HOTJOIN_DISABLED
 
 	return 0;
 }
@@ -1406,7 +1480,7 @@ static void st21nfc_ctrl_remove(struct platform_device *pdev)
 
 static const struct of_device_id st21nfc_ctrl_of_match[] = {
 	{ .compatible = "st,st21nfc_gpio" },
-	{ }
+	{}
 };
 
 MODULE_DEVICE_TABLE(of, st21nfc_ctrl_of_match);
@@ -1429,7 +1503,8 @@ static int __init st21nfc_dual_init(void)
 	int ret;
 
 	if (enable_debug_log)
-	    pr_info("%s :Loading st21nfc driver %s\n", __func__, DRIVER_VERSION);
+		pr_info("%s :Loading st21nfc driver %s\n", __func__,
+			DRIVER_VERSION);
 
 	ret = platform_driver_register(&st21nfc_ctrl_driver);
 	if (ret)
@@ -1441,8 +1516,8 @@ static int __init st21nfc_dual_init(void)
 		return ret;
 	}
 
-    if (enable_debug_log)
-	    pr_info("%s :nfc dual-driver module loaded\n", __func__);
+	if (enable_debug_log)
+		pr_info("%s :nfc dual-driver module loaded\n", __func__);
 
 	return 0;
 }
